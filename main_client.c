@@ -340,7 +340,7 @@ int main(int argc, char **argv) {
             send_line("SELECT|NEW\n");
         }
         else {
-            char sel[128];
+            char sel[LINE_LEN + 14];
 
             snprintf(sel, sizeof sel,
                      "SELECT|JOIN|%s\n", line);
