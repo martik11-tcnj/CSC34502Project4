@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <libssh/libssh.h>
 
 #define PORT 1004
 #define LINE_LEN 2048
