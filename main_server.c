@@ -339,7 +339,8 @@ int main(void) {
     struct sockaddr_in a = {0};
 
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = INADDR_ANY;
+    /* Only the SSH daemon on this machine may reach the chat service. */
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     a.sin_port = htons(PORT);
 
     if (bind(s, (struct sockaddr *)&a, sizeof a) < 0) {
