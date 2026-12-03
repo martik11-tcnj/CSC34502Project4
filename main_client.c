@@ -1,4 +1,5 @@
 
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <errno.h>
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
 #include <libssh/libssh.h>
@@ -17,8 +19,9 @@
 #define LINE_LEN 2048
 #define MAX_USERS 128
 
-static int sockfd;
-static volatile int connected = 1;
+static ssh_session session;
+static ssh_channel channel;
+static int connected = 1;
 
 typedef struct {
     char name[64];
@@ -76,7 +79,7 @@ static int send_line(const char *s) {
     size_t n = strlen(s), o = 0;
 
     while (o < n) {
-        ssize_t k = send(sockfd, s + o, n - o, MSG_NOSIGNAL);
+        int k = ssh_channel_write(channel, s + o, (uint32_t)(n - o));
 
         if (k <= 0)
             return -1;
@@ -93,13 +96,12 @@ static int recv_line(char *b, size_t cap) {
 
     while (n + 1 < cap) {
         char c;
-        ssize_t k = recv(sockfd, &c, 1, 0);
+        int k = ssh_channel_read(channel, &c, 1, 0);
 
         if (k == 0)
             return n ? (b[n] = '\0', (int)n) : 0;
 
         if (k < 0) {
-            if (errno == EINTR) continue;
             return -1;
         }
 
@@ -149,18 +151,8 @@ static void show_room_list(const char *line) {
     }
 }
 
-/* Receive messages from server */
-static void *receiver(void *unused) {
-    (void)unused;
-
-    char line[LINE_LEN];
-
-    while (connected) {
-        int n = recv_line(line, sizeof line);
-
-        if (n <= 0)
-            break;
-
+/* Display one complete line received through the SSH channel. */
+static void display_message(const char *line) {
         if (!strncmp(line, "SYS|", 4)) {
             printf("\n%s\n", line + 4);
         }
@@ -182,14 +174,24 @@ static void *receiver(void *unused) {
         else if (!strncmp(line, "ERR|", 4)) {
             fprintf(stderr, "Server: %s\n", line + 4);
             connected = 0;
-            break;
         }
 
-        fflush(stdout);
-    }
+    fflush(stdout);
+}
 
-    connected = 0;
-    return NULL;
+/* Close the forwarding channel and SSH connection on every exit path. */
+static void close_tunnel(void) {
+    if (channel) {
+        ssh_channel_send_eof(channel);
+        ssh_channel_close(channel);
+        ssh_channel_free(channel);
+        channel = NULL;
+    }
+    if (session) {
+        ssh_disconnect(session);
+        ssh_free(session);
+        session = NULL;
+    }
 }
 
 static void usage(const char *p) {
@@ -199,6 +201,8 @@ static void usage(const char *p) {
 
 /* Client entry point */
 int main(int argc, char **argv) {
+    /* Keep select() and terminal input in sync. */
+    setvbuf(stdin, NULL, _IONBF, 0);
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     signal(SIGPIPE, SIG_IGN);
 
@@ -226,38 +230,48 @@ int main(int argc, char **argv) {
             *p = '_';
     }
 
-    /* Resolve server address */
-    struct addrinfo hints = {0};
-    struct addrinfo *res = NULL;
+    /* Authenticate to the server's SSH daemon, then forward to the local
+       chat listener. The SSH account name may differ from the chat name. */
+    char ssh_user[128];
+    printf("SSH user name: ");
+    fflush(stdout);
+    if (!fgets(ssh_user, sizeof ssh_user, stdin)) return 1;
+    ssh_user[strcspn(ssh_user, "\r\n")] = 0;
+    if (!ssh_user[0]) return 1;
 
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-
-    int e = getaddrinfo(argv[1], "1004", &hints, &res);
-
-    if (e) {
-        fprintf(stderr, "Could not resolve server: %s\n",
-                gai_strerror(e));
+    session = ssh_new();
+    if (!session) return 1;
+    if (ssh_options_set(session, SSH_OPTIONS_HOST, argv[1]) != SSH_OK ||
+        ssh_options_set(session, SSH_OPTIONS_USER, ssh_user) != SSH_OK ||
+        ssh_connect(session) != SSH_OK) {
+        fprintf(stderr, "SSH connection failed: %s\n", ssh_get_error(session));
+        close_tunnel();
         return 1;
     }
 
-    sockfd = socket(res->ai_family,
-                    res->ai_socktype,
-                    res->ai_protocol);
-
-    if (sockfd < 0 ||
-        connect(sockfd, res->ai_addr, res->ai_addrlen) < 0) {
-
-        perror("connect");
-        freeaddrinfo(res);
-
-        if (sockfd >= 0)
-            close(sockfd);
-
+    /* Require a previously trusted host key, as with the ssh command. */
+    if (ssh_session_is_known_server(session) != SSH_KNOWN_HOSTS_OK) {
+        fprintf(stderr, "SSH host key is not trusted. Connect with ssh first "
+                        "and verify the server's host key.\n");
+        close_tunnel();
         return 1;
     }
 
-    freeaddrinfo(res);
+    if (ssh_userauth_publickey_auto(session, NULL, NULL) != SSH_AUTH_SUCCESS) {
+        char *password = getpass("SSH password: ");
+        if (!password || ssh_userauth_password(session, NULL, password) != SSH_AUTH_SUCCESS) {
+            fprintf(stderr, "SSH authentication failed: %s\n", ssh_get_error(session));
+            close_tunnel();
+            return 1;
+        }
+    }
+    channel = ssh_channel_new(session);
+    if (!channel || ssh_channel_open_forward(channel, "127.0.0.1", PORT,
+                                               "127.0.0.1", 0) != SSH_OK) {
+        fprintf(stderr, "SSH port forwarding failed: %s\n", ssh_get_error(session));
+        close_tunnel();
+        return 1;
+    }
 
     /* Determine room selection mode */
     char hello[256];
@@ -281,8 +295,8 @@ int main(int argc, char **argv) {
              username, mode, room);
 
     if (send_line(hello) < 0) {
-        perror("send");
-        close(sockfd);
+        fprintf(stderr, "SSH send failed: %s\n", ssh_get_error(session));
+        close_tunnel();
         return 1;
     }
 
@@ -290,13 +304,13 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "LIST")) {
         if (recv_line(line, sizeof line) <= 0) {
             fprintf(stderr, "Server closed connection.\n");
-            close(sockfd);
+            close_tunnel();
             return 1;
         }
 
         if (strncmp(line, "ROOMS|", 6)) {
             fprintf(stderr, "%s\n", line);
-            close(sockfd);
+            close_tunnel();
             return 1;
         }
 
@@ -314,7 +328,7 @@ int main(int argc, char **argv) {
             fflush(stdout);
 
             if (!fgets(choice, sizeof choice, stdin)) {
-                close(sockfd);
+                close_tunnel();
                 return 1;
             }
 
@@ -329,7 +343,7 @@ int main(int argc, char **argv) {
 
                 if (*choice == 0 || *end || id <= 0) {
                     fprintf(stderr, "Invalid room number.\n");
-                    close(sockfd);
+                    close_tunnel();
                     return 1;
                 }
 
@@ -353,13 +367,13 @@ int main(int argc, char **argv) {
     /* Receive room assignment */
     if (recv_line(line, sizeof line) <= 0) {
         fprintf(stderr, "Server closed connection.\n");
-        close(sockfd);
+        close_tunnel();
         return 1;
     }
 
     if (strncmp(line, "WELCOME|", 8)) {
         fprintf(stderr, "%s\n", line);
-        close(sockfd);
+        close_tunnel();
         return 1;
     }
 
@@ -371,41 +385,53 @@ int main(int argc, char **argv) {
     printf("Type messages and press Enter. "
            "Press Enter on an empty line to leave.\n");
 
-    /* Start receiving thread */
-    pthread_t tid;
-
-    if (pthread_create(&tid, NULL, receiver, NULL) != 0) {
-        perror("pthread_create");
-        close(sockfd);
-        return 1;
-    }
-
-    /* Main thread sends messages */
+    /* One thread owns the SSH session. Poll it alongside terminal input so
+       simultaneous incoming messages and typing do not share libssh state. */
     char input[LINE_LEN];
+    char incoming[LINE_LEN];
+    size_t used = 0;
+    while (connected) {
+        int available = ssh_channel_poll_timeout(channel, 0, 0);
+        if (available == SSH_ERROR) break;
+        if (available == 0 && (ssh_channel_is_eof(channel) ||
+                               ssh_channel_is_closed(channel))) break;
+        if (available > 0) {
+            char data[512];
+            int n = ssh_channel_read(channel, data,
+                                     available < (int)sizeof data ? available : (int)sizeof data, 0);
+            if (n <= 0) break;
+            for (int i = 0; i < n; i++) {
+                if (data[i] == '\n') {
+                    incoming[used] = 0;
+                    display_message(incoming);
+                    used = 0;
+                } else if (data[i] != '\r' && used + 1 < sizeof incoming) {
+                    incoming[used++] = data[i];
+                }
+            }
+            continue;
+        }
 
-    while (connected && fgets(input, sizeof input, stdin)) {
+        fd_set readfds;
+        struct timeval timeout = {0, 100000};
+        FD_ZERO(&readfds);
+        FD_SET(STDIN_FILENO, &readfds);
+        int ready = select(STDIN_FILENO + 1, &readfds, NULL, NULL, &timeout);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0) continue;
+        if (!fgets(input, sizeof input, stdin)) break;
         input[strcspn(input, "\r\n")] = 0;
-
-        if (!input[0])
-            break;
-
+        if (!input[0]) break;
         printf("\033[1m*%s*\033[0m\n", input);
-
         char out[LINE_LEN + 2];
-
         snprintf(out, sizeof out, "%s\n", input);
-
-        if (send_line(out) < 0)
-            break;
+        if (send_line(out) < 0) break;
     }
 
-    connected = 0;
-
-    shutdown(sockfd, SHUT_RDWR);
-    pthread_join(tid, NULL);
-    close(sockfd);
-
+    close_tunnel();
     printf("Disconnected.\n");
-
     return 0;
 }
